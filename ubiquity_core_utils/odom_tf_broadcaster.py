@@ -7,17 +7,31 @@ from nav_msgs.msg import Odometry
 import rclpy
 from rclpy.executors import ExternalShutdownException
 from rclpy.node import Node
+from rclpy.time import Time
 from sensor_msgs.msg import BatteryState
 from tf2_ros import TransformBroadcaster
 
 
 class OdomTFBroadcaster(Node):
-    """Bridges raw MCB odometry and battery telemetry to standard stamped ROS 2 topics."""
+    """
+    Bridge raw MCB odometry and battery telemetry to standard stamped ROS 2 topics.
+
+    Odometry publishing is event-driven: every incoming ``/mcb*/odometry`` sample is
+    stamped and published immediately to ``/odom`` and TF (``odom -> base_link``) with
+    no periodic polling timer or stale pose re-broadcasts. The legacy
+    ``publish_rate_hz`` parameter is retained for launch compatibility and ignored.
+    """
+
+    _NS_PER_SEC = 1_000_000_000
+    _OFFSET_RESET_THRESHOLD_NS = 500_000_000  # 0.5 s jump triggers offset reset
+    _MAX_STAMP_LAG_NS = 150_000_000  # Clamp smoothed stamp to [now - 0.15 s, now]
+    _OFFSET_EWMA_ALPHA = 0.02
 
     def __init__(self):
         super().__init__('odom_tf_broadcaster')
         self.declare_parameter('odom_frame_id', 'odom')
         self.declare_parameter('base_frame_id', 'base_link')
+        # Deprecated: retained for backward compatibility with launch files; ignored.
         self.declare_parameter('publish_rate_hz', 20.0)
         self.declare_parameter('stale_timeout_sec', 1.0)
         self.declare_parameter('publish_tf', True)
@@ -30,7 +44,6 @@ class OdomTFBroadcaster(Node):
             'stale_timeout_sec').get_parameter_value().double_value
         self.publish_tf = self.get_parameter(
             'publish_tf').get_parameter_value().bool_value
-        rate = max(1.0, self.get_parameter('publish_rate_hz').get_parameter_value().double_value)
 
         self.tf_broadcaster = TransformBroadcaster(self)
         self.odom_pub = self.create_publisher(Odometry, '/odom', 10)
@@ -43,13 +56,19 @@ class OdomTFBroadcaster(Node):
 
         self.subs = {}
         self.msgs = {}
+        self._clock_offsets = {}
+        self._last_stamp_ns = 0
         self._discovery_fast = True
+
+        self.get_logger().info(
+            'OdomTFBroadcaster initialized in event-driven mode '
+            '(publish_rate_hz parameter is deprecated and ignored)'
+        )
 
         # Subscribe eagerly to canonical /mcb/odometry so /odom starts without waiting 5s
         self._subscribe_odom_topic('/mcb/odometry')
         self._discovery_timer = self.create_timer(0.5, self.discover_topics)
         self.discover_topics()
-        self.create_timer(1.0 / rate, self.publish_odometry)
 
     def _subscribe_odom_topic(self, topic: str):
         if topic not in self.subs:
@@ -81,24 +100,67 @@ class OdomTFBroadcaster(Node):
 
     def _record_odom(self, topic: str, msg: Odometry):
         self.msgs[topic] = (msg, time.monotonic())
+        self.publish_odometry()
+
+    def _compute_stamp_ns(self, topic, msg, pi_now_ns: int) -> int:
+        """Compute a strictly monotonic ROS timestamp in nanoseconds."""
+        est_ns = pi_now_ns
+        if topic is not None and msg is not None:
+            src_sec = msg.header.stamp.sec
+            src_nsec = msg.header.stamp.nanosec
+            if src_sec > 0 or (src_sec == 0 and src_nsec > 0):
+                src_stamp_ns = src_sec * self._NS_PER_SEC + src_nsec
+                raw_offset_ns = pi_now_ns - src_stamp_ns
+                prev_offset_ns = self._clock_offsets.get(topic)
+
+                if prev_offset_ns is None:
+                    offset_ns = raw_offset_ns
+                else:
+                    innovation_ns = raw_offset_ns - prev_offset_ns
+                    if abs(innovation_ns) > self._OFFSET_RESET_THRESHOLD_NS:
+                        offset_ns = raw_offset_ns
+                    elif innovation_ns < 0:
+                        offset_ns = raw_offset_ns
+                    else:
+                        offset_ns = prev_offset_ns + int(
+                            round(self._OFFSET_EWMA_ALPHA * innovation_ns)
+                        )
+
+                self._clock_offsets[topic] = offset_ns
+                est_ns = src_stamp_ns + offset_ns
+
+                min_ns = max(0, pi_now_ns - self._MAX_STAMP_LAG_NS)
+                if est_ns < min_ns:
+                    est_ns = min_ns
+                elif est_ns > pi_now_ns:
+                    est_ns = pi_now_ns
+
+        stamp_ns = max(est_ns, self._last_stamp_ns + 1)
+        self._last_stamp_ns = stamp_ns
+        return stamp_ns
 
     def publish_odometry(self):
-        """Aggregate odometry sources, stamp with current ROS time, and broadcast TF."""
+        """Aggregate active odometry sources, apply monotonic ROS timestamp, and broadcast TF."""
         if not self.msgs:
             return
 
         now_mono = time.monotonic()
-        active = [m for m, t in self.msgs.values() if (now_mono - t) <= self.stale_timeout]
+        active = [
+            (topic, m)
+            for topic, (m, t) in self.msgs.items()
+            if (now_mono - t) <= self.stale_timeout
+        ]
         if not active:
             return
 
-        now_ros = self.get_clock().now().to_msg()
+        pi_now_ns = self.get_clock().now().nanoseconds
         n_msgs = len(active)
 
         if n_msgs == 1:
-            m = active[0]
+            topic, m = active[0]
+            stamp_ns = self._compute_stamp_ns(topic, m, pi_now_ns)
             odom = Odometry()
-            odom.header.stamp = now_ros
+            odom.header.stamp = Time(nanoseconds=stamp_ns).to_msg()
             odom.header.frame_id = self.odom_frame_id
             odom.child_frame_id = self.base_frame_id
             odom.pose = m.pose
@@ -106,33 +168,43 @@ class OdomTFBroadcaster(Node):
             q = m.pose.pose.orientation
             pos = m.pose.pose.position
         else:
+            stamp_ns = self._compute_stamp_ns(None, None, pi_now_ns)
             odom = Odometry()
-            odom.header.stamp = now_ros
+            odom.header.stamp = Time(nanoseconds=stamp_ns).to_msg()
             odom.header.frame_id = self.odom_frame_id
             odom.child_frame_id = self.base_frame_id
-            odom.pose.pose.orientation.w = 0.0
             inv_n = 1.0 / n_msgs
+            qx = 0.0
+            qy = 0.0
+            qz = 0.0
+            qw = 0.0
 
-            for m in active:
+            for _, m in active:
                 p = m.pose.pose.position
                 o = m.pose.pose.orientation
                 tw = m.twist.twist
                 odom.pose.pose.position.x += p.x * inv_n
                 odom.pose.pose.position.y += p.y * inv_n
                 odom.pose.pose.position.z += p.z * inv_n
-                odom.pose.pose.orientation.x += o.x * inv_n
-                odom.pose.pose.orientation.y += o.y * inv_n
-                odom.pose.pose.orientation.z += o.z * inv_n
-                odom.pose.pose.orientation.w += o.w * inv_n
+
+                sign = -1.0 if (qx * o.x + qy * o.y + qz * o.z + qw * o.w) < 0.0 else 1.0
+                qx += sign * o.x * inv_n
+                qy += sign * o.y * inv_n
+                qz += sign * o.z * inv_n
+                qw += sign * o.w * inv_n
+
                 odom.twist.twist.linear.x += tw.linear.x * inv_n
                 odom.twist.twist.angular.z += tw.angular.z * inv_n
 
             q = odom.pose.pose.orientation
-            norm = math.sqrt(q.x * q.x + q.y * q.y + q.z * q.z + q.w * q.w) or 1.0
-            q.x /= norm
-            q.y /= norm
-            q.z /= norm
-            q.w /= norm
+            norm = math.sqrt(qx * qx + qy * qy + qz * qz + qw * qw)
+            if norm > 0.0:
+                q.x = qx / norm
+                q.y = qy / norm
+                q.z = qz / norm
+                q.w = qw / norm
+            else:
+                q.w = 1.0
             pos = odom.pose.pose.position
 
         self.odom_pub.publish(odom)
